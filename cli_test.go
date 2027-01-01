@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2014, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
@@ -437,7 +440,7 @@ func TestCLI_ParseFlags(t *testing.T) {
 			&Config{
 				Exec: &config.ExecConfig{
 					Enabled: config.Bool(true),
-					Command: config.String("command"),
+					Command: []string{"command"},
 				},
 			},
 			false,
@@ -641,6 +644,104 @@ func TestCLI_ParseFlags(t *testing.T) {
 			false,
 		},
 		{
+			"service-query",
+			[]string{
+				"-service-query", "service",
+			},
+			&Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{
+						Query: config.String("service"),
+					},
+				},
+			},
+			false,
+		},
+		{
+			"query_multi",
+			[]string{
+				"-service-query", "service",
+				"-service-query", "tag.service",
+				"-service-query", "tag.service@datacenter",
+			},
+			&Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{
+						Query: config.String("service"),
+					},
+					&ServiceConfig{
+						Query: config.String("tag.service"),
+					},
+					&ServiceConfig{
+						Query: config.String("tag.service@datacenter"),
+					},
+				},
+			},
+			false,
+		},
+		{
+			"service_format",
+			[]string{
+				"-service-query", "service",
+				"-service-format-id", "id",
+				"-service-format-name", "name",
+				"-service-format-address", "host",
+				"-service-format-tag", "tag",
+				"-service-format-port", "port",
+			},
+			&Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{
+						Query:         config.String("service"),
+						FormatId:      config.String("id"),
+						FormatName:    config.String("name"),
+						FormatAddress: config.String("host"),
+						FormatTag:     config.String("tag"),
+						FormatPort:    config.String("port"),
+					},
+				},
+			},
+			false,
+		},
+		{
+			"service_format_multy",
+			[]string{
+				"-service-query", "foo",
+				"-service-format-id", "foo/id",
+				"-service-format-name", "foo/name",
+				"-service-format-address", "foo/host",
+				"-service-format-tag", "foo/tag",
+				"-service-format-port", "foo/port",
+				"-service-query", "bar",
+				"-service-format-id", "bar/id",
+				"-service-format-name", "bar/name",
+				"-service-format-address", "bar/host",
+				"-service-format-tag", "bar/tag",
+				"-service-format-port", "bar/port",
+			},
+			&Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{
+						Query:         config.String("foo"),
+						FormatId:      config.String("foo/id"),
+						FormatName:    config.String("foo/name"),
+						FormatAddress: config.String("foo/host"),
+						FormatTag:     config.String("foo/tag"),
+						FormatPort:    config.String("foo/port"),
+					},
+					&ServiceConfig{
+						Query:         config.String("bar"),
+						FormatId:      config.String("bar/id"),
+						FormatName:    config.String("bar/name"),
+						FormatAddress: config.String("bar/host"),
+						FormatTag:     config.String("bar/tag"),
+						FormatPort:    config.String("bar/port"),
+					},
+				},
+			},
+			false,
+		},
+		{
 			"syslog",
 			[]string{"-syslog"},
 			&Config{
@@ -674,6 +775,16 @@ func TestCLI_ParseFlags(t *testing.T) {
 			&Config{
 				Vault: &config.VaultConfig{
 					Address: config.String("vault_addr"),
+				},
+			},
+			false,
+		},
+		{
+			"vault-namespace",
+			[]string{"-vault-namespace", "vault_namespace"},
+			&Config{
+				Vault: &config.VaultConfig{
+					Namespace: config.String("vault_namespace"),
 				},
 			},
 			false,
@@ -922,6 +1033,46 @@ func TestCLI_ParseFlags(t *testing.T) {
 			},
 			false,
 		},
+		{
+			"vault-k8s-auth-role-name",
+			[]string{"-vault-k8s-auth-role-name", "default"},
+			&Config{
+				Vault: &config.VaultConfig{
+					K8SAuthRoleName: config.String("default"),
+				},
+			},
+			false,
+		},
+		{
+			"vault-k8s-service-account-token",
+			[]string{"-vault-k8s-service-account-token", "service-token"},
+			&Config{
+				Vault: &config.VaultConfig{
+					K8SServiceAccountToken: config.String("service-token"),
+				},
+			},
+			false,
+		},
+		{
+			"vault-k8s-service-account-token-path",
+			[]string{"-vault-k8s-service-account-token-path", "/path/to/token"},
+			&Config{
+				Vault: &config.VaultConfig{
+					K8SServiceAccountTokenPath: config.String("/path/to/token"),
+				},
+			},
+			false,
+		},
+		{
+			"vault-k8s-service-mount-path",
+			[]string{"-vault-k8s-service-mount-path", "kubernetes"},
+			&Config{
+				Vault: &config.VaultConfig{
+					K8SServiceMountPath: config.String("kubernetes"),
+				},
+			},
+			false,
+		},
 
 		// Edge cases
 		{
@@ -930,7 +1081,7 @@ func TestCLI_ParseFlags(t *testing.T) {
 			&Config{
 				Exec: &config.ExecConfig{
 					Enabled: config.Bool(true),
-					Command: config.String("my command to run"),
+					Command: []string{"my command to run"},
 				},
 			},
 			false,
@@ -944,7 +1095,7 @@ func TestCLI_ParseFlags(t *testing.T) {
 			&Config{
 				Exec: &config.ExecConfig{
 					Enabled: config.Bool(true),
-					Command: config.String("command 1"),
+					Command: []string{"command 1"},
 				},
 			},
 			false,

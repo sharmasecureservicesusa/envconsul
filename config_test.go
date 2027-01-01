@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2014, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
@@ -452,7 +455,7 @@ func TestParse(t *testing.T) {
 			}`,
 			&Config{
 				Exec: &config.ExecConfig{
-					Command: config.String("command"),
+					Command: []string{"command"},
 				},
 			},
 			false,
@@ -836,6 +839,56 @@ func TestParse(t *testing.T) {
 			false,
 		},
 		{
+			"service",
+			`service {
+				query = "foo.bar"
+			}`,
+			&Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{
+						Query: config.String("foo.bar"),
+					},
+				},
+			},
+			false,
+		},
+		{
+			"service_multi",
+			`service {}
+			service{}`,
+			&Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{},
+					&ServiceConfig{},
+				},
+			},
+			false,
+		},
+		{
+			"service format",
+			`service {
+				query = "foo.bar"
+				format_id = "{{ service }}/{{ key }}"
+				format_name = "{{ service }}/{{ key }}"
+				format_address = "{{ service }}/{{ key }}"
+				format_tag = "{{ service }}/{{ key }}"
+				format_port = "{{ service }}/{{ key }}"
+			}`,
+			&Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{
+						Query:         config.String("foo.bar"),
+						FormatId:      config.String("{{ service }}/{{ key }}"),
+						FormatName:    config.String("{{ service }}/{{ key }}"),
+						FormatAddress: config.String("{{ service }}/{{ key }}"),
+						FormatTag:     config.String("{{ service }}/{{ key }}"),
+						FormatPort:    config.String("{{ service }}/{{ key }}"),
+					},
+				},
+			},
+			false,
+		},
+		{
 			"syslog",
 			`syslog {}`,
 			&Config{
@@ -903,6 +956,18 @@ func TestParse(t *testing.T) {
 			&Config{
 				Vault: &config.VaultConfig{
 					Address: config.String("address"),
+				},
+			},
+			false,
+		},
+		{
+			"vault_namespace",
+			`vault {
+				namespace = "namespace"
+			}`,
+			&Config{
+				Vault: &config.VaultConfig{
+					Namespace: config.String("namespace"),
 				},
 			},
 			false,
@@ -1344,17 +1409,17 @@ func TestConfig_Merge(t *testing.T) {
 			"exec",
 			&Config{
 				Exec: &config.ExecConfig{
-					Command: config.String("command"),
+					Command: []string{"command"},
 				},
 			},
 			&Config{
 				Exec: &config.ExecConfig{
-					Command: config.String("command-diff"),
+					Command: []string{"command-diff"},
 				},
 			},
 			&Config{
 				Exec: &config.ExecConfig{
-					Command: config.String("command-diff"),
+					Command: []string{"command-diff"},
 				},
 			},
 		},
@@ -1716,6 +1781,16 @@ func TestDefaultConfig(t *testing.T) {
 			false,
 		},
 		{
+			"VAULT_NAMESPACE",
+			"namespace",
+			&Config{
+				Vault: &config.VaultConfig{
+					Namespace: config.String("namespace"),
+				},
+			},
+			false,
+		},
+		{
 			"VAULT_TOKEN",
 			"abcd1234",
 			&Config{
@@ -1925,7 +2000,7 @@ func TestFinalize(t *testing.T) {
 				}
 			default:
 				if eq, err := tc.isEqual(tc.test, tc.expt); !eq {
-					t.Errorf(err.Error())
+					t.Errorf("%s", err.Error())
 				}
 			}
 		})

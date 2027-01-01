@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2014, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
@@ -6,11 +9,11 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +22,6 @@ import (
 	"github.com/hashicorp/consul-template/config"
 	dep "github.com/hashicorp/consul-template/dependency"
 	"github.com/hashicorp/consul-template/watch"
-	shellwords "github.com/mattn/go-shellwords"
 	"github.com/pkg/errors"
 )
 
@@ -50,6 +52,8 @@ type Runner struct {
 	// configPrefixMap is a map of a dependency's hashcode back to the config
 	// prefix that created it.
 	configPrefixMap map[string]*PrefixConfig
+
+	configServiceMap map[string]*ServiceConfig
 
 	// data is the latest representation of the data from Consul.
 	data map[string]interface{}
@@ -84,18 +88,42 @@ type Runner struct {
 
 	// watcher is the watcher this runner is using.
 	watcher *watch.Watcher
+	// dedicated token watcher
+	vaultTokenWatcher *watch.Watcher
 }
 
 // NewRunner accepts a config, command, and boolean value for once mode.
 func NewRunner(config *Config, once bool) (*Runner, error) {
-	log.Printf("[INFO] (runner) creating new runner (once: %v)", once)
+	namedLogger("runner").Info("creating new runner", "once:", once)
 
 	runner := &Runner{
-		config: config,
-		once:   once,
+		config:           config,
+		once:             once,
+		data:             make(map[string]interface{}),
+		configPrefixMap:  make(map[string]*PrefixConfig),
+		configServiceMap: make(map[string]*ServiceConfig),
+		inStream:         os.Stdin,
+		outStream:        os.Stdout,
+		errStream:        os.Stderr,
+		ErrCh:            make(chan error),
+		DoneCh:           make(chan struct{}),
+		ExitCh:           make(chan int, 1),
 	}
 
-	if err := runner.init(); err != nil {
+	// Create the clientset
+	clients, err := newClientSet(config)
+	if err != nil {
+		return nil, fmt.Errorf("runner: %w", err)
+	}
+
+	// needs to be run early to do initial token handling
+	runner.vaultTokenWatcher, err = watch.VaultTokenWatcher(
+		clients, config.Vault, runner.DoneCh)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := runner.init(clients); err != nil {
 		return nil, err
 	}
 
@@ -105,7 +133,8 @@ func NewRunner(config *Config, once bool) (*Runner, error) {
 // Start creates a new runner and begins watching dependencies and quiescence
 // timers. This is the main event loop and will block until finished.
 func (r *Runner) Start() {
-	log.Printf("[INFO] (runner) starting")
+	logger := namedLogger("runner")
+	logger.Info("starting")
 
 	// Create the pid before doing anything.
 	if err := r.storePid(); err != nil {
@@ -138,7 +167,7 @@ func (r *Runner) Start() {
 
 			// If we are waiting for quiescence, setup the timers
 			if config.BoolVal(r.config.Wait.Enabled) {
-				log.Printf("[INFO] (runner) quiescence timers starting")
+				logger.Info("quiescence timers starting")
 				r.minTimer = time.After(config.TimeDurationVal(r.config.Wait.Min))
 				if r.maxTimer == nil {
 					r.maxTimer = time.After(config.TimeDurationVal(r.config.Wait.Max))
@@ -146,20 +175,27 @@ func (r *Runner) Start() {
 				continue
 			}
 		case <-r.minTimer:
-			log.Printf("[INFO] (runner) quiescence minTimer fired")
+			logger.Info("quiescence minTimer fired")
 			r.minTimer, r.maxTimer = nil, nil
 		case <-r.maxTimer:
-			log.Printf("[INFO] (runner) quiescence maxTimer fired")
+			logger.Info("quiescence maxTimer fired")
 			r.minTimer, r.maxTimer = nil, nil
 		case err := <-r.watcher.ErrCh():
-			// Intentionally do not send the error back up to the runner. Eventually,
-			// once Consul API implements errwrap and multierror, we can check the
-			// "type" of error and conditionally alert back.
+			// Intentionally do not send the error back up to the runner.
+			// Eventually, once Consul API implements errwrap and multierror,
+			// we can check the "type" of error and conditionally alert back.
 			//
 			// if err.Contains(Something) {
 			//   errCh <- err
 			// }
-			log.Printf("[ERR] (runner) watcher reported error: %s", err)
+			logger.Error("watcher reported error:", err)
+			if r.once {
+				r.ErrCh <- err
+				return
+			}
+		case err := <-r.vaultTokenWatcher.ErrCh():
+			// follow same pattern as primary watcher
+			logger.Error("vault watcher reported error:", err)
 			if r.once {
 				r.ErrCh <- err
 				return
@@ -167,7 +203,7 @@ func (r *Runner) Start() {
 		case code := <-exitCh:
 			r.ExitCh <- code
 		case <-r.DoneCh:
-			log.Printf("[INFO] (runner) received finish")
+			logger.Info("received finish")
 			return
 		}
 
@@ -198,13 +234,14 @@ func (r *Runner) Stop() {
 		return
 	}
 
-	log.Printf("[INFO] (runner) stopping")
-	r.stopWatcher()
+	logger := namedLogger("runner")
+	logger.Info("stopping")
+	r.stopWatchers()
 	r.stopChild()
 
 	if err := r.deletePid(); err != nil {
-		log.Printf("[WARN] (runner) could not remove pid at %#v: %s",
-			r.config.PidFile, err)
+		logger.Warn(fmt.Sprintf("could not remove pid at %#v: %s",
+			r.config.PidFile, err))
 	}
 
 	r.stopped = true
@@ -216,7 +253,7 @@ func (r *Runner) Stop() {
 func (r *Runner) Receive(d dep.Dependency, data interface{}) {
 	r.dependenciesLock.Lock()
 	defer r.dependenciesLock.Unlock()
-	log.Printf("[DEBUG] (runner) receiving dependency %s", d)
+	namedLogger("runner").Debug("receiving dependency", d.String())
 	r.data[d.String()] = data
 }
 
@@ -234,7 +271,8 @@ func (r *Runner) Signal(s os.Signal) error {
 // Run executes and manages the child process with the correct environment. The
 // current environment is also copied into the child process environment.
 func (r *Runner) Run() (<-chan int, error) {
-	log.Printf("[INFO] (runner) running")
+	logger := namedLogger("runner")
+	logger.Info("running")
 
 	env := make(map[string]string)
 
@@ -249,7 +287,7 @@ func (r *Runner) Run() (<-chan int, error) {
 	for _, d := range r.dependencies {
 		data, ok := r.data[d.String()]
 		if !ok {
-			log.Printf("[INFO] (runner) missing data for %s", d)
+			logger.Info("missing data for", d)
 			return nil, nil
 		}
 
@@ -258,22 +296,24 @@ func (r *Runner) Run() (<-chan int, error) {
 			r.appendPrefixes(env, typed, data)
 		case *dep.VaultReadQuery:
 			r.appendSecrets(env, typed, data)
+		case *dep.CatalogServiceQuery:
+			r.appendServices(env, typed, data)
 		default:
 			return nil, fmt.Errorf("unknown dependency type %T", typed)
 		}
 	}
 
 	// Print the final environment
-	log.Printf("[TRACE] Environment:")
+	logger.Trace("Environment:")
 	for k, v := range env {
-		log.Printf("[TRACE]   %s=%q", k, v)
+		logger.Trace(fmt.Sprintf("%s=%q", k, v))
 	}
 
 	// If the resulting map is the same, do not do anything. We use a length
 	// check first to get a small performance increase if something has changed
 	// so we don't immediately delegate to reflect which is slow.
 	if len(r.env) == len(env) && reflect.DeepEqual(r.env, env) {
-		log.Printf("[INFO] (runner) environment was the same")
+		logger.Info("environment was the same")
 		return nil, nil
 	}
 
@@ -281,7 +321,7 @@ func (r *Runner) Run() (<-chan int, error) {
 	r.env = env
 
 	if r.child != nil {
-		log.Printf("[INFO] (runner) stopping existing child process")
+		logger.Info("stopping existing child process")
 		r.stopChild()
 	}
 
@@ -312,12 +352,10 @@ func (r *Runner) Run() (<-chan int, error) {
 		cmdEnv = append(cmdEnv, fmt.Sprintf("%s=%s", k, v))
 	}
 
-	p := shellwords.NewParser()
-	args, err := p.Parse(config.StringVal(r.config.Exec.Command))
+	args, subshell, err := child.CommandPrep(r.config.Exec.Command)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed parsing command")
+		return nil, errors.Wrap(err, "parsing command")
 	}
-
 	child, err := child.New(&child.NewInput{
 		Stdin:        r.inStream,
 		Stdout:       r.outStream,
@@ -330,6 +368,7 @@ func (r *Runner) Run() (<-chan int, error) {
 		KillSignal:   config.SignalVal(r.config.Exec.KillSignal),
 		KillTimeout:  config.TimeDurationVal(r.config.Exec.KillTimeout),
 		Splay:        config.TimeDurationVal(r.config.Exec.Splay),
+		Setpgid:      subshell, // only setpgid for 'sh -c' subshell calls
 	})
 	if err != nil {
 		return nil, errors.Wrap(err, "spawning child")
@@ -347,6 +386,7 @@ func applyFormatTemplate(contents, key string) (string, error) {
 		"key": func() (string, error) {
 			return key, nil
 		},
+		"replaceKey": replaceKey,
 	}
 
 	tmpl, err := template.New("filter").Funcs(funcs).Parse(contents)
@@ -360,6 +400,16 @@ func applyFormatTemplate(contents, key string) (string, error) {
 	}
 
 	return buf.String(), nil
+}
+
+func replaceKey(args ...string) string {
+	if len(args) != 3 {
+		return args[0]
+	}
+	return map[bool]string{
+		true:  args[1],
+		false: args[2],
+	}[args[0] == args[2]]
 }
 
 func applyPathTemplate(contents string) (string, error) {
@@ -386,8 +436,103 @@ func applyPathTemplate(contents string) (string, error) {
 	return buf.String(), nil
 }
 
+func applyServiceTemplate(contents, service, key string) (string, error) {
+	funcs := template.FuncMap{
+		"service": func() (string, error) {
+			return service, nil
+		},
+		"key": func() (string, error) {
+			return key, nil
+		},
+	}
+
+	tmpl, err := template.New("filter").Funcs(funcs).Parse(contents)
+	if err != nil {
+		return "", nil
+	}
+
+	var buf bytes.Buffer
+	if err = tmpl.Execute(&buf, nil); err != nil {
+		return "", err
+	}
+
+	return buf.String(), nil
+}
+
+func (r *Runner) appendServices(env map[string]string, d *dep.CatalogServiceQuery, data interface{}) (err error) {
+	typed, ok := data.([]*dep.CatalogService)
+	if !ok {
+		return fmt.Errorf("error converting to service %s", d)
+	}
+
+	for _, ser := range typed {
+		serKV := make(map[string]string)
+		cs := r.configServiceMap[d.String()]
+
+		keyFormat := ser.ServiceName + "/id"
+		if cs != nil && config.StringPresent(cs.FormatId) {
+			keyFormat, err = applyServiceTemplate(config.StringVal(cs.FormatId), ser.ServiceName, "id")
+			if err != nil {
+				return err
+			}
+		}
+		serKV[keyFormat] = ser.ServiceID
+
+		keyFormat = ser.ServiceName + "/name"
+		if cs != nil && config.StringPresent(cs.FormatName) {
+			keyFormat, err = applyServiceTemplate(config.StringVal(cs.FormatName), ser.ServiceName, "name")
+			if err != nil {
+				return err
+			}
+		}
+		serKV[keyFormat] = ser.ServiceName
+
+		keyFormat = ser.ServiceName + "/address"
+		if cs != nil && config.StringPresent(cs.FormatAddress) {
+			keyFormat, err = applyServiceTemplate(config.StringVal(cs.FormatAddress), ser.ServiceName, "address")
+			if err != nil {
+				return err
+			}
+		}
+		serKV[keyFormat] = ser.ServiceAddress
+
+		keyFormat = ser.ServiceName + "/tag"
+		if cs != nil && config.StringPresent(cs.FormatTag) {
+			keyFormat, err = applyServiceTemplate(config.StringVal(cs.FormatTag), ser.ServiceName, "tag")
+			if err != nil {
+				return err
+			}
+		}
+		serKV[keyFormat] = strings.Join([]string(ser.ServiceTags), ",")
+
+		keyFormat = ser.ServiceName + "/port"
+		if cs != nil && config.StringPresent(cs.FormatPort) {
+			keyFormat, err = applyServiceTemplate(config.StringVal(cs.FormatPort), ser.ServiceName, "port")
+			if err != nil {
+				return err
+			}
+		}
+		serKV[keyFormat] = strconv.Itoa(ser.ServicePort)
+
+		for key, value := range serKV {
+			if config.BoolVal(r.config.Upcase) {
+				key = strings.ToUpper(key)
+			}
+
+			if config.BoolVal(r.config.Sanitize) {
+				key = InvalidRegexp.ReplaceAllString(key, "_")
+			}
+
+			env[key] = value
+		}
+	}
+
+	return
+}
+
 func (r *Runner) appendPrefixes(
-	env map[string]string, d *dep.KVListQuery, data interface{}) error {
+	env map[string]string, d *dep.KVListQuery, data interface{},
+) error {
 	var err error
 
 	typed, ok := data.([]*dep.KeyPair)
@@ -439,11 +584,12 @@ func (r *Runner) appendPrefixes(
 			key = strings.ToUpper(key)
 		}
 
+		logger := namedLogger("runner")
 		if current, ok := env[key]; ok {
-			log.Printf("[DEBUG] (runner) overwriting %s=%q (was %q) from %s", key, value, current, d)
+			logger.Debug(fmt.Sprintf("overwriting %s=%q (was %q) from %s", key, value, current, d))
 			env[key] = value
 		} else {
-			log.Printf("[DEBUG] (runner) setting %s=%q from %s", key, value, d)
+			logger.Debug(fmt.Sprintf("setting %s=%q from %s", key, value, d))
 			env[key] = value
 		}
 	}
@@ -463,8 +609,10 @@ func isVaultKv2(data map[string]interface{}) bool {
 }
 
 func (r *Runner) appendSecrets(
-	env map[string]string, d *dep.VaultReadQuery, data interface{}) error {
+	env map[string]string, d *dep.VaultReadQuery, data interface{},
+) error {
 	var err error
+	logger := namedLogger("runner")
 
 	typed, ok := data.(*dep.Secret)
 	if !ok {
@@ -497,20 +645,32 @@ func (r *Runner) appendSecrets(
 		//			...
 		// 		}
 		// }
-		log.Printf("[DEBUG] Found KV2 secret")
+		logger.Debug("Found KV2 secret")
 
 		if valueMap["data"] == nil {
-			log.Printf("[DEBUG] KV2 secret is nil or was deleted")
+			logger.Debug("KV2 secret is nil or was deleted")
 			valueMap = nil
 		} else {
 			valueMap = valueMap["data"].(map[string]interface{})
 		}
 	}
 
-	for key, value := range valueMap {
+	var applyPerKeyFormat bool
+	var keyFormats map[string][]*KeyFormat
+
+	// pre-populate key formats map here so we don't have a potential O(n^2) complexity in the loop later
+	if cp.Keys != nil && !config.StringPresent(cp.Format) {
+		applyPerKeyFormat = true
+		keyFormats = make(map[string][]*KeyFormat)
+		for _, v := range *cp.Keys {
+			keyFormats[*v.Name] = append(keyFormats[*v.Name], v)
+		}
+	}
+
+	for originalKey, value := range valueMap {
 		// Ignore any keys that are empty (not sure if this is even possible in
 		// Vault, but I play defense).
-		if strings.TrimSpace(key) == "" {
+		if strings.TrimSpace(originalKey) == "" {
 			continue
 		}
 
@@ -519,52 +679,81 @@ func (r *Runner) appendSecrets(
 			continue
 		}
 
-		// NoPrefix is nil when not set in config. Default to including prefix for Vault secrets.
-		if cp.NoPrefix == nil || !config.BoolVal(cp.NoPrefix) {
-			// Replace the path slashes with an underscore.
-			pc, ok := r.configPrefixMap[d.String()]
+		keys := []string{originalKey}
+		// Check for per-key configuration override on a very early stage
+		// before the `key` is updated with prefix or become uppercase
+		if applyPerKeyFormat {
+			keyFormat, ok := keyFormats[originalKey]
 			if !ok {
-				return fmt.Errorf("missing dependency %s", d)
+				logger.Debug(fmt.Sprintf("skipping key '%s' since it is not listed in configuration", originalKey))
+				continue
 			}
-
-			path, err := applyPathTemplate(config.StringVal(pc.Path))
-			if err != nil {
-				return err
+			appliedFormats := []string{}
+			for _, format := range keyFormat {
+				if config.StringPresent(format.Format) {
+					key, err := applyFormatTemplate(*format.Format, originalKey)
+					if err != nil {
+						return err
+					}
+					appliedFormats = append(appliedFormats, key)
+				}
 			}
-			path = InvalidRegexp.ReplaceAllString(path, "_")
-
-			// Prefix the key value with the path value.
-			key = fmt.Sprintf("%s_%s", path, key)
-		}
-
-		// If the user specified a custom format, apply that here.
-		if config.StringPresent(cp.Format) {
-			key, err = applyFormatTemplate(config.StringVal(cp.Format), key)
-			if err != nil {
-				return err
+			// reset keys slice in case of per-key formatting
+			if len(appliedFormats) > 0 {
+				keys = appliedFormats
 			}
 		}
 
-		if config.BoolVal(r.config.Sanitize) {
-			key = InvalidRegexp.ReplaceAllString(key, "_")
-		}
+		for i := range keys {
+			key := keys[i]
+			// NoPrefix is nil when not set in config. Default to including prefix for Vault secrets.
+			if cp.NoPrefix == nil || !config.BoolVal(cp.NoPrefix) {
+				// Replace the path slashes with an underscore.
+				pc, ok := r.configPrefixMap[d.String()]
+				if !ok {
+					return fmt.Errorf("missing dependency %s", d)
+				}
 
-		if config.BoolVal(r.config.Upcase) {
-			key = strings.ToUpper(key)
-		}
+				path, err := applyPathTemplate(config.StringVal(pc.Path))
+				if err != nil {
+					return err
+				}
+				path = InvalidRegexp.ReplaceAllString(path, "_")
 
-		if _, ok := env[key]; ok {
-			log.Printf("[DEBUG] (runner) overwriting %s from %s", key, d)
-		} else {
-			log.Printf("[DEBUG] (runner) setting %s from %s", key, d)
-		}
+				// Prefix the key value with the path value.
+				key = fmt.Sprintf("%s_%s", path, key)
+			}
 
-		val, ok := value.(string)
-		if !ok {
-			log.Printf("[WARN] (runner) skipping key '%s', invalid type for value. got %v, not string", key, reflect.TypeOf(value))
-			continue
+			// If the user specified a custom format for all keys, apply that here.
+			if config.StringPresent(cp.Format) {
+				key, err = applyFormatTemplate(config.StringVal(cp.Format), key)
+				if err != nil {
+					return err
+				}
+			}
+
+			if config.BoolVal(r.config.Sanitize) {
+				key = InvalidRegexp.ReplaceAllString(key, "_")
+			}
+
+			if config.BoolVal(r.config.Upcase) {
+				key = strings.ToUpper(key)
+			}
+
+			val, ok := value.(string)
+			if !ok {
+				logger.Warn(fmt.Sprintf("skipping key '%s', invalid type for value. got %v, not string", key, reflect.TypeOf(value)))
+				continue
+			}
+
+			if _, ok := env[key]; ok {
+				logger.Debug(fmt.Sprintf("overwriting %s from %s", key, d))
+			} else {
+				logger.Debug(fmt.Sprintf("setting %s from %s", key, d))
+			}
+
+			env[key] = val
 		}
-		env[key] = val
 	}
 
 	return nil
@@ -572,7 +761,7 @@ func (r *Runner) appendSecrets(
 
 // init creates the Runner's underlying data structures and returns an error if
 // any problems occur.
-func (r *Runner) init() error {
+func (r *Runner) init(clients *dep.ClientSet) error {
 	// Ensure default configuration values
 	r.config = DefaultConfig().Merge(r.config)
 	r.config.Finalize()
@@ -582,31 +771,16 @@ func (r *Runner) init() error {
 	if err != nil {
 		return err
 	}
-	log.Printf("[DEBUG] (runner) final config: %s", result)
+	logger := namedLogger("runner")
+	logger.Debug("final config:", string(result))
 
-	// Create the clientset
-	clients, err := newClientSet(r.config)
-	if err != nil {
-		return fmt.Errorf("runner: %s", err)
-	}
+	// Set's consul-template's default vault lease duration and renewal thresh
+	// these will go away with hashicat as it will eliminate the setting
+	dep.SetVaultDefaultLeaseDuration(config.TimeDurationVal(r.config.Vault.DefaultLeaseDuration))
+	dep.SetVaultLeaseRenewalThreshold(valueFrom(r.config.Vault.LeaseRenewalThreshold))
 
 	// Create the watcher
-	watcher, err := newWatcher(r.config, clients, r.once)
-	if err != nil {
-		return fmt.Errorf("runner: %s", err)
-	}
-	r.watcher = watcher
-
-	r.data = make(map[string]interface{})
-	r.configPrefixMap = make(map[string]*PrefixConfig)
-
-	r.inStream = os.Stdin
-	r.outStream = os.Stdout
-	r.errStream = os.Stderr
-
-	r.ErrCh = make(chan error)
-	r.DoneCh = make(chan struct{})
-	r.ExitCh = make(chan int, 1)
+	r.watcher = newWatcher(r.config, clients, r.once)
 
 	// Parse and add consul dependencies
 	for _, p := range *r.config.Prefixes {
@@ -622,6 +796,17 @@ func (r *Runner) init() error {
 		r.configPrefixMap[d.String()] = p
 	}
 
+	// Parse and add consul services
+	for _, s := range *r.config.Services {
+		d, err := dep.NewCatalogServiceQuery(config.StringVal(s.Query))
+		if err != nil {
+			return err
+		}
+
+		r.dependencies = append(r.dependencies, d)
+		r.configServiceMap[d.String()] = s
+	}
+
 	// Parse and add vault dependencies - it is important that this come after
 	// consul, because consul should never be permitted to overwrite values from
 	// vault; that would expose a security hole since access to consul is
@@ -632,7 +817,7 @@ func (r *Runner) init() error {
 			return err
 		}
 
-		log.Printf("[INFO] looking at vault %s", path)
+		logger.Info("looking at vault", "path", path)
 		d, err := dep.NewVaultReadQuery(path)
 		if err != nil {
 			return err
@@ -644,10 +829,14 @@ func (r *Runner) init() error {
 	return nil
 }
 
-func (r *Runner) stopWatcher() {
+func (r *Runner) stopWatchers() {
 	if r.watcher != nil {
-		log.Printf("[DEBUG] (runner) stopping watcher")
+		namedLogger("runner").Debug("stopping watcher")
 		r.watcher.Stop()
+	}
+	if r.vaultTokenWatcher != nil {
+		namedLogger("runner").Debug("stopping vault token watcher")
+		r.vaultTokenWatcher.Stop()
 	}
 }
 
@@ -656,7 +845,7 @@ func (r *Runner) stopChild() {
 	defer r.childLock.RUnlock()
 
 	if r.child != nil {
-		log.Printf("[DEBUG] (runner) stopping child process")
+		namedLogger("runner").Debug("stopping child process")
 		r.child.Stop()
 	}
 }
@@ -668,9 +857,9 @@ func (r *Runner) storePid() error {
 		return nil
 	}
 
-	log.Printf("[INFO] creating pid file at %q", path)
+	namedLogger("runner").Info("creating pid file at", path)
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o666)
 	if err != nil {
 		return fmt.Errorf("runner: could not open pid file: %s", err)
 	}
@@ -691,7 +880,7 @@ func (r *Runner) deletePid() error {
 		return nil
 	}
 
-	log.Printf("[DEBUG] removing pid file at %q", path)
+	namedLogger("runner").Debug("removing pid file at", path)
 
 	stat, err := os.Stat(path)
 	if err != nil {
@@ -738,6 +927,7 @@ func newClientSet(c *Config) (*dep.ClientSet, error) {
 
 	if err := clients.CreateVaultClient(&dep.CreateVaultClientInput{
 		Address:                      config.StringVal(c.Vault.Address),
+		Namespace:                    config.StringVal(c.Vault.Namespace),
 		Token:                        config.StringVal(c.Vault.Token),
 		UnwrapToken:                  config.BoolVal(c.Vault.UnwrapToken),
 		SSLEnabled:                   config.BoolVal(c.Vault.SSL.Enabled),
@@ -754,6 +944,10 @@ func newClientSet(c *Config) (*dep.ClientSet, error) {
 		TransportMaxIdleConns:        config.IntVal(c.Vault.Transport.MaxIdleConns),
 		TransportMaxIdleConnsPerHost: config.IntVal(c.Vault.Transport.MaxIdleConnsPerHost),
 		TransportTLSHandshakeTimeout: config.TimeDurationVal(c.Vault.Transport.TLSHandshakeTimeout),
+		K8SAuthRoleName:              config.StringVal(c.Vault.K8SAuthRoleName),
+		K8SServiceAccountTokenPath:   config.StringVal(c.Vault.K8SServiceAccountTokenPath),
+		K8SServiceAccountToken:       config.StringVal(c.Vault.K8SServiceAccountToken),
+		K8SServiceMountPath:          config.StringVal(c.Vault.K8SServiceMountPath),
 	}); err != nil {
 		return nil, fmt.Errorf("runner: %s", err)
 	}
@@ -762,10 +956,10 @@ func newClientSet(c *Config) (*dep.ClientSet, error) {
 }
 
 // newWatcher creates a new watcher.
-func newWatcher(c *Config, clients *dep.ClientSet, once bool) (*watch.Watcher, error) {
-	log.Printf("[INFO] (runner) creating watcher")
+func newWatcher(c *Config, clients *dep.ClientSet, once bool) *watch.Watcher {
+	namedLogger("runner").Info("creating watcher")
 
-	w, err := watch.NewWatcher(&watch.NewWatcherInput{
+	return watch.NewWatcher(&watch.NewWatcherInput{
 		Clients:             clients,
 		MaxStale:            config.TimeDurationVal(c.MaxStale),
 		Once:                once,
@@ -778,10 +972,6 @@ func newWatcher(c *Config, clients *dep.ClientSet, once bool) (*watch.Watcher, e
 		RetryFuncVault:   watch.RetryFunc(c.Vault.Retry.RetryFunc()),
 		VaultToken:       clients.Vault().Token(),
 	})
-	if err != nil {
-		return nil, errors.Wrap(err, "runner")
-	}
-	return w, nil
 }
 
 // applyConfigEnv applies custom env variables and allowlist/denylist rules from config
@@ -805,7 +995,7 @@ func (r *Runner) applyConfigEnv(env map[string]string) map[string]string {
 	}
 
 	keys := make(map[string]bool, len(env))
-	for k, _ := range env {
+	for k := range env {
 		keys[k] = true
 	}
 
@@ -827,7 +1017,7 @@ func (r *Runner) applyConfigEnv(env map[string]string) map[string]string {
 	allowlist := combineLists(r.config.Exec.Env.Allowlist, r.config.Exec.Env.AllowlistDeprecated)
 	if n := len(allowlist); n > 0 {
 		include := make(map[string]bool, n)
-		for k, _ := range keys {
+		for k := range keys {
 			if anyGlobMatch(k, allowlist) {
 				include[k] = true
 			}
@@ -842,7 +1032,7 @@ func (r *Runner) applyConfigEnv(env map[string]string) map[string]string {
 	// finalized first.
 	denylist := combineLists(r.config.Exec.Env.Denylist, r.config.Exec.Env.DenylistDeprecated)
 	if len(denylist) > 0 {
-		for k, _ := range keys {
+		for k := range keys {
 			if anyGlobMatch(k, denylist) {
 				delete(keys, k)
 			}
@@ -850,7 +1040,7 @@ func (r *Runner) applyConfigEnv(env map[string]string) map[string]string {
 	}
 
 	// Filter env to allowed keys
-	for k, _ := range env {
+	for k := range env {
 		if _, ok := keys[k]; !ok {
 			delete(env, k)
 		}

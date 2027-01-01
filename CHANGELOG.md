@@ -1,6 +1,79 @@
 ## envconsul CHANGELOG
 
-## v.0.11.0 (Nov 30, 2020)
+## v0.14.1 (Oct 22, 2026)
+
+SECURITY:
+* Bump Go toolchain from 1.26.4 to 1.26.10 to address GO-2026-5856 and HTTP/2 vulnerabilities (GO-2026-6603, GO-2026-6610, GO-2026-6611, GO-2026-6612, GO-2026-6617) [[GH-412](https://github.com/hashicorp/envconsul/pull/412)]
+* Bump consul-template from 0.42.1 to 0.43.1, lifting golang.org/x/net to v0.60.0 and golang.org/x/crypto to v0.57.0, clearing all x/net and x/crypto vulnerability alerts [[GH-413](https://github.com/hashicorp/envconsul/pull/413)]
+
+DEPENDENCIES:
+* Bump github.com/hashicorp/go-syslog from 1.0.0 to 1.0.1 [[GH-420](https://github.com/hashicorp/envconsul/pull/420)]
+
+## v0.14.0 (Jul 09, 2026)
+
+SECURITY:
+* Upgrade github.com/hashicorp/cronexpr to v1.1.3 [[GH-408](https://github.com/hashicorp/envconsul/pull/408)]
+* Update consul-temple to 0.42.1, go to 1.26.4 ([#410](https://github.com/hashicorp/envconsul/pull/410))
+
+## v0.13.4 (Aug 21, 2025)
+
+SECURITY:
+* fix: critical Golang vulnerabilities (CVE-2025-22869, CVE-2025-22871) [[GH-380](https://github.com/hashicorp/envconsul/pull/380)]
+
+IMPROVEMENTS:
+* Update Golang from 1.22 to 1.25 [[GH-381](https://github.com/hashicorp/envconsul/pull/381)]
+
+## v0.13.3 (Jan 17, 2025)
+
+SECURITY:
+* Critical Golang vulnerability in v0.13.2 [[GH-366](https://github.com/hashicorp/envconsul/pull/366)
+
+BUG FIXES:
+* Add LICENSE file to compiled linux distribution and docker image [[GH-365](https://github.com/hashicorp/envconsul/pull/365)
+
+
+## v0.13.2 (May 22, 2023)
+
+SECURITY:
+* Update dependencies to address CVE-2022-41723.
+
+## v0.13.1 (Oct 03, 2022)
+
+BUG FIXES:
+* Fix not passing through configuration setting properly to underlying consul-template config [[GH-312](https://github.com/hashicorp/envconsul/pull/312), [GH-310](https://github.com/hashicorp/envconsul/issues/310)]
+* Fix issue with vault agent token file reading [[GH-314](https://github.com/hashicorp/envconsul/pull/314), [GH-275](https://github.com/hashicorp/envconsul/issues/275)]
+
+
+## v0.13.0 (Jul 19, 2022)
+
+BUG FIXES:
+* Fix using an interactive shell as the command [[GH-306](https://github.com/hashicorp/envconsul/pull/306), [GH-305](https://github.com/hashicorp/envconsul/issues/305)]
+* Fix command argument parsing [GH-304](https://github.com/hashicorp/envconsul/pull/304), [GH-297](https://github.com/hashicorp/envconsul/issues/297)]
+* Version and help output to STDOUT [[GH-289](https://github.com/hashicorp/envconsul/pull/289), [GH-279](https://github.com/hashicorp/envconsul/issues/279)]
+
+IMPROVEMENTS:
+* Support Vault K8s authorization [[GH-281](https://github.com/hashicorp/envconsul/pull/281), [GH-274](https://github.com/hashicorp/envconsul/issues/274)]
+* Allow multiple secrets with same name [[GH-296](https://github.com/hashicorp/envconsul/pull/296)]
+* Don't log  Go scheduler signals [[GH-288](https://github.com/hashicorp/envconsul/pull/288), [GH-285](https://github.com/hashicorp/envconsul/issues/285)]
+* Build darwin-arm64 binaries [[GH-276](https://github.com/hashicorp/envconsul/issues/276)]
+
+
+## v0.12.1 (Nov 17, 2021)
+
+BUG FIXES:
+
+* Fix Vault lease duration default value [[GH-273](https://github.com/hashicorp/envconsul/pull/273), [GH-272](https://github.com/hashicorp/envconsul/issues/272)].
+
+## v0.12.0 (Oct 07, 2021)
+
+IMPROVEMENTS:
+* New docker image [[GH-265](https://github.com/hashicorp/envconsul/pull/265), [GH-258](https://github.com/hashicorp/envconsul/issues/258), [GH-229](https://github.com/hashicorp/envconsul/issues/229)]
+* Add support for Vault Namespaces [[GH-262](https://github.com/hashicorp/envconsul/pull/262), [GH-184](https://github.com/hashicorp/envconsul/issues/184)]
+* New feature to allow only fetching a subset of keys from Vault Secret [[GH-259](https://github.com/hashicorp/envconsul/pull/259), [GH-235](https://github.com/hashicorp/envconsul/issues/235)]
+* Ability to customize environment variable names [[GH-236](https://github.com/hashicorp/envconsul/pull/236), [GH-234](https://github.com/hashicorp/envconsul/issues/234)]
+* Supports fetching service information [[GH-220](https://github.com/hashicorp/envconsul/pull/220)]
+
+## v0.11.0 (Nov 30, 2020)
 
 IMPROVEMENTS:
 

@@ -1,4 +1,6 @@
-# envconsul [![Build Status](https://circleci.com/gh/hashicorp/envconsul.svg?style=svg)](https://circleci.com/gh/hashicorp/envconsul)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hashicorp/envconsul.svg)](https://pkg.go.dev/github.com/hashicorp/envconsul)
+[![build](https://github.com/hashicorp/envconsul/actions/workflows/build.yml/badge.svg)](https://github.com/hashicorp/envconsul/actions/workflows/build.yml)
+[![ci](https://github.com/hashicorp/envconsul/actions/workflows/ci.yml/badge.svg)](https://github.com/hashicorp/envconsul/actions/workflows/ci.yml)
 
 Envconsul provides a convenient way to launch a subprocess with environment
 variables populated from HashiCorp [Consul][consul] and [Vault][vault]. The tool
@@ -12,7 +14,7 @@ populated from Consul or Vault, but the application is unaware; applications
 just read environment variables. This enables extreme flexibility and
 portability for applications across systems.
 
-**The documentation in this README corresponds to the master branch of envconsul. It may contain unreleased features or different APIs than the most recently released version. Please see the Git tag that corresponds to your version of envconsul for the proper documentation.**
+**The documentation in this README corresponds to the `main` branch of envconsul. It may contain unreleased features or different APIs than the most recently released version. Please see the Git tag that corresponds to your version of envconsul for the proper documentation.**
 
 ## Community Support
 
@@ -20,7 +22,7 @@ If you have questions about how envconsul works, its capabilities or anything
 other than a bug or feature request (use github's issue tracker for those),
 please see our community support resources.
 
-Community portal: https://discuss.hashicorp.com/c/consul
+Community portal: https://discuss.hashicorp.com/tags/c/consul/29/envconsul
 
 Other resources: https://www.consul.io/community.html
 
@@ -103,8 +105,8 @@ This short example assumes Consul is installed locally.
     port=80
     ```
 
-For more examples and use cases, please see the [examples folder][examples] in
-this repository.
+For more examples and use cases, please see the [examples](#Examples) in
+this README.
 
 ## Usage
 
@@ -138,6 +140,11 @@ dashes to underscores).
 
 ```shell
 $ envconsul -upcase -sanitize -prefix my-app python my-app.my
+```
+
+Read information about service.
+```shell
+$ envconsul -service-query my-service
 ```
 
 Read secrets from Vault.
@@ -242,7 +249,7 @@ consul {
   }
 }
 
-# This block defines the configuration the the child process to execute and
+# This block defines the configuration of the child process to execute and
 # manage.
 exec {
   # This is the command to execute as a child process. There can be only one
@@ -336,6 +343,11 @@ prefix {
   # value between `{{ key }}` will be replaced with the key.
   format = "custom_{{ key }}"
 
+  # This tells Envconsul to use a custom formatter when printing the key. The
+  # value after "replaceKey" in  `{{ key | replaceKey `actualKey` `expectedKey` }}` will be replaced with the next value.
+  # You could replace more then one key.
+  format = "custom_{{ key | replaceKey `actualKey1` `expectedKey1` | replaceKey `actualKey2` `expectedKey2` }}"  
+
   # This tells Envconsul to not prefix the keys with their parent "folder".
   # The default for `prefix` (consul) is true, the default for `secret` (vault)
   # is false. The differing defaults is to maintain backward compatibility.
@@ -395,6 +407,11 @@ vault {
   # of the address is required.
   address = "https://vault.service.consul:8200"
 
+  # This is a Vault Enterprise namespace to use for reading/writing secrets.
+  #
+  # This value can also be specified via the environment variable VAULT_NAMESPACE.
+  namespace = "foo"
+
   # This is the token to use when communicating with the Vault server.
   # Like other tools that integrate with Vault, Envconsul makes the
   # assumption that you provide it with a Vault token; it does not have the
@@ -422,13 +439,39 @@ vault {
   # If you are unfamiliar with Vault's architecture, Vault requires tokens be
   # renewed at some regular interval or they will be revoked. Envconsul will
   # automatically renew the token at half the lease duration of the token. The
-  # default value is true, but this option can be disabled if you want to renew
-  # the Vault token using an out-of-band process.
+  # default value is true (exception below), but this option can be disabled if
+  # you want to renew the Vault token using an out-of-band process.
+  # 
+  # There is an exception to the default such that if vault_agent_token_file is
+  # set, either from the command line or the above option, renew_token defaults
+  # to false to avoid renewal conflicts between envconsul and vault-agent.
   #
   # Note that secrets specified as a prefix are always renewed, even if this
   # option is set to false. This option only applies to the top-level Vault
   # token itself.
   renew_token = true
+
+  # This is a role name for k8s auth method. It will be ignored if "token" set.
+  # This option enables the kubernetes auth method that provies a way
+  # to authenticate Vault using a Kubernetes Service Account Token.
+  # This method of authentication makes it easy to introduce a Vault
+  # token into a Kubernetes Pod.
+  # The default value is "".
+  k8s_auth_role_name = ""
+
+  # This is the path of file that contains service token for k8s auth method.
+  # It will be ignored if "k8s_service_account_token" set.
+  # The default value is "/run/secrets/kubernetes.io/serviceaccount/token".
+  k8s_service_account_token_path = "/run/secrets/kubernetes.io/serviceaccount/token"
+
+  # Value of an account token for k8s auth method. If set, then it will be used
+  # instead of "k8s_service_account_token_path".
+  # The default value is "".
+  k8s_service_account_token = "some_token"
+
+  # This is a part of k8s login path, by default the value is "kubernetes",
+  # which means to use login path as "auth/kubernetes/login".
+  k8s_service_mount_path = "kubernetes"
 
   # This section details the retry options for connecting to Vault. Please see
   # the retry options in the Consul section for more information (they are the
@@ -443,6 +486,22 @@ vault {
   ssl {
     # ...
   }
+
+# This specifies a service in Consul to watch. This may be specified multiple
+# times to watch multiple prefixes, and the bottom-most service takes
+# precedence, should any values overlap.
+service {
+  # This is the query of the service in Consul from which to read data.
+  query = "my-service"
+
+  # This tells Envconsul to use a custom formatter when printing the key. The
+  # value between `{{ key }}` and `{{ service }}` will be replaced with the key
+  # and service name. Default format `{{ service }}/{{ key }}`
+  format_id = "pg/{{ key }}"
+  format_name = "pg/{{ key }}"
+  format_address = "pg/host"
+  format_tag = "pg/{{ key }}"
+  format_port = "pg/{{ key }}"
 }
 
 # This is the quiescence timers; it defines the minimum and maximum amount of
@@ -558,7 +617,7 @@ envconsul will return an error if you try to read from a value that returns a
 map, for example.
 
 First, you must add the vault address and token information to the configuration
-file. It is not possible to specify these values via the command line:
+file. The configuration can also be set via command-line flags to `envconsul`:
 
 ```hcl
 vault {
@@ -639,6 +698,113 @@ secret {
 The format string is passed to the go formatter and "{{ key }}" dictates where
 the key will go. This will help filter out the environment when execing to a
 child-process, for example.
+
+In case, you need only a subset of keys from a Vault prefix, you can achieve this by applying a per-key configuration:
+
+```hcl
+secret {
+  path   = "secret/passwords"
+  key {
+    name   = "username"
+  }
+}
+```
+
+```shell
+$ envconsul \
+    -config="./config.hcl" \
+    env
+
+secret_passwords_username=foo
+```
+
+It is also possible to apply a per-key formatting that behaves the same as the `secret` level `format` option:
+
+```hcl
+secret {
+  path   = "secret/passwords"
+  key {
+    name   = "username"
+    format = "readonly_user_{{ key }}"
+  }
+  key {
+    name   = "password"
+    format = "custom_prefix_{{ key }}"
+  }
+}
+```
+
+```shell
+$ envconsul \
+    -config="./config.hcl" \
+    env
+
+secret_passwords_readonly_user_username=foo
+secret_passwords_custom_prefix_password=bar
+```
+
+**NOTE**: per-key configuration works **only** in case of absence of `secret`-level `format` configuration option.
+
+Hence, the following set-up skips per-key configuration in favor of `format` from the top level `secret` block:
+
+```hcl
+secret {
+  path   = "secret/passwords"
+  format = "creds_{{ key }}"
+
+  key {
+    name   = "username"
+    format = "readonly_user_{{ key }}"
+  }
+  key {
+    name   = "password"
+    format = "custom_prefix_{{ key }}"
+  }
+}
+```
+
+```shell
+$ envconsul \
+    -config="./config.hcl" \
+    env
+
+secret_passwords_creds_username=foo
+secret_passwords_creds_password=bar
+```
+
+If you need the same secret to be available under
+different env var name,
+this could be achieved by applying another format
+for the same secret key:
+
+```hcl
+secret {
+  no_prefix = true
+  path   = "secret/passwords"
+  key {
+    name   = "username"
+    format = "readonly_user_{{ key }}"
+  }
+  key {
+    name   = "password"
+    format = "custom_prefix_{{ key }}"
+  }
+  key {
+    name   = "password"
+    format = "legacy_format_password_db"
+  }
+}
+```
+
+```shell
+$ envconsul \
+    -config="./config.hcl" \
+    env
+
+readonly_user_username=foo
+custom_prefix_password=bar
+legacy_format_password_db=bar
+```
 
 
 ## Debugging

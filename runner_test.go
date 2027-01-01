@@ -1,3 +1,6 @@
+// Copyright IBM Corp. 2014, 2026
+// SPDX-License-Identifier: MPL-2.0
+
 package main
 
 import (
@@ -21,9 +24,10 @@ func TestRunner_appendSecrets(t *testing.T) {
 		data     *dependency.Secret
 		keyNames []string
 		notFound bool
+		format   string
 	}{
 		{
-			name:     "kv1 secret",
+			name:     "kv1_secret",
 			path:     "kv/foo",
 			noPrefix: config.Bool(false),
 			data: &dependency.Secret{
@@ -34,6 +38,35 @@ func TestRunner_appendSecrets(t *testing.T) {
 			},
 			keyNames: []string{"kv_foo_bar", "kv_foo_zed"},
 			notFound: false,
+			format:   "{{ key }}",
+		},
+		{
+			name:     "kv1_secret_prefix_suffix",
+			path:     "kv/foo",
+			noPrefix: config.Bool(false),
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"bar": secrets[0],
+					"zed": secrets[1],
+				},
+			},
+			keyNames: []string{"prefix_kv_foo_bar_sufix", "prefix_kv_foo_zed_sufix"},
+			notFound: false,
+			format:   "prefix_{{ key }}_sufix",
+		},
+		{
+			name:     "kv1_secret_replaceKey",
+			path:     "kv/foo",
+			noPrefix: config.Bool(false),
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"bar": secrets[0],
+					"zed": secrets[1],
+				},
+			},
+			keyNames: []string{"prefix_bar_sufix", "prefix_zed_sufix"},
+			notFound: false,
+			format:   "prefix_{{ key | replaceKey `kv_foo_bar` `bar` | replaceKey `kv_foo_zed` `zed` }}_sufix",
 		},
 		{
 			name:     "kv2 secret",
@@ -53,6 +86,7 @@ func TestRunner_appendSecrets(t *testing.T) {
 			},
 			keyNames: []string{"secret_data_foo_bar", "secret_data_foo_zed"},
 			notFound: false,
+			format:   "{{ key }}",
 		},
 		{
 			name:     "kv2 secret destroyed",
@@ -143,14 +177,23 @@ func TestRunner_appendSecrets(t *testing.T) {
 
 	for _, tc := range tt {
 		t.Run(fmt.Sprintf("%s", tc.name), func(t *testing.T) {
-			cfg := Config{
+			cfg := map[bool]Config{true: {
+				Secrets: &PrefixConfigs{
+					&PrefixConfig{
+						Path:     config.String(tc.path),
+						NoPrefix: tc.noPrefix,
+						Format:   &tc.format,
+					},
+				},
+			}, false: {
 				Secrets: &PrefixConfigs{
 					&PrefixConfig{
 						Path:     config.String(tc.path),
 						NoPrefix: tc.noPrefix,
 					},
 				},
-			}
+			}}[tc.format != ""]
+
 			c := DefaultConfig().Merge(&cfg)
 			r, err := NewRunner(c, true)
 			if err != nil {
@@ -191,6 +234,326 @@ func TestRunner_appendSecrets(t *testing.T) {
 	}
 }
 
+func TestRunner_perKeyConfigurationOverride(t *testing.T) {
+	cases := []struct {
+		name        string
+		path        string
+		format      string
+		noPrefix    bool
+		upCase      bool
+		data        *dependency.Secret
+		expectedEnv map[string]string
+		keys        *KeyFormats
+	}{
+		{
+			name:     "backward compatability, empty format, no key override",
+			path:     "stage/app-a/db-credentials",
+			format:   "",
+			noPrefix: true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			expectedEnv: map[string]string{
+				"user":     "db-app-user",
+				"password": "db-app-password",
+			},
+		},
+		{
+			name:     "backward compatability, prefix format is set, no key override",
+			path:     "stage/app-a/db-credentials",
+			format:   "DB_CREDENTIALS_{{ key }}",
+			noPrefix: true,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			expectedEnv: map[string]string{
+				"DB_CREDENTIALS_USER":     "db-app-user",
+				"DB_CREDENTIALS_PASSWORD": "db-app-password",
+			},
+		},
+		{
+			name:     "backward compatability, prefix format is set, key override should be skipped",
+			path:     "stage/app-a/db-credentials",
+			format:   "DB_CREDENTIALS_{{ key }}",
+			noPrefix: true,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			keys: &KeyFormats{
+				&KeyFormat{
+					Name:   config.String("user"),
+					Format: config.String("DB_OVERRIDDEN_USER"),
+				},
+			},
+			expectedEnv: map[string]string{
+				"DB_CREDENTIALS_USER":     "db-app-user",
+				"DB_CREDENTIALS_PASSWORD": "db-app-password",
+			},
+		},
+		{
+			name:     "key override should be applied",
+			path:     "stage/app-a/db-credentials",
+			format:   "",
+			noPrefix: true,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			keys: &KeyFormats{
+				&KeyFormat{
+					Name:   config.String("user"),
+					Format: config.String("DB_OVERRIDDEN_USER"),
+				},
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: config.String("DB_OVERRIDDEN_PASSWORD"),
+				},
+			},
+			expectedEnv: map[string]string{
+				"DB_OVERRIDDEN_USER":     "db-app-user",
+				"DB_OVERRIDDEN_PASSWORD": "db-app-password",
+			},
+		},
+		{
+			name:     "key override should be applied",
+			path:     "stage/app-a/db-credentials",
+			format:   "",
+			noPrefix: false,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			keys: &KeyFormats{
+				&KeyFormat{
+					Name:   config.String("user"),
+					Format: config.String("DB_OVERRIDDEN_USER"),
+				},
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: config.String("DB_OVERRIDDEN_PASSWORD"),
+				},
+			},
+			expectedEnv: map[string]string{
+				"STAGE_APP_A_DB_CREDENTIALS_DB_OVERRIDDEN_USER":     "db-app-user",
+				"STAGE_APP_A_DB_CREDENTIALS_DB_OVERRIDDEN_PASSWORD": "db-app-password",
+			},
+		},
+		{
+			name:     "fetch only a subset of keys",
+			path:     "stage/app-a/db-credentials",
+			format:   "",
+			noPrefix: true,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			keys: &KeyFormats{
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: config.String("DB_OVERRIDDEN_PASSWORD"),
+				},
+			},
+			expectedEnv: map[string]string{
+				"DB_OVERRIDDEN_PASSWORD": "db-app-password",
+			},
+		},
+		{
+			name:     "more than one format for the same key",
+			path:     "stage/app-a/db-credentials",
+			format:   "",
+			noPrefix: true,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			keys: &KeyFormats{
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: config.String("DB_OVERRIDDEN_PASSWORD"),
+				},
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: config.String("LEGACY_PASSWORD_VAR"),
+				},
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: config.String("my_debug_{{ key }}"),
+				},
+			},
+			expectedEnv: map[string]string{
+				"DB_OVERRIDDEN_PASSWORD": "db-app-password",
+				"LEGACY_PASSWORD_VAR":    "db-app-password",
+				"MY_DEBUG_PASSWORD":      "db-app-password",
+			},
+		},
+		{
+			name:     "unknown keys from configuration should not affect the flow",
+			path:     "stage/app-a/db-credentials",
+			format:   "",
+			noPrefix: true,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			keys: &KeyFormats{
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: config.String("DB_OVERRIDDEN_PASSWORD"),
+				},
+				&KeyFormat{
+					Name:   config.String("unknown_key"),
+					Format: config.String("UNKNOWN_KEY_WILL_BE_IGNORED"),
+				},
+			},
+			expectedEnv: map[string]string{
+				"DB_OVERRIDDEN_PASSWORD": "db-app-password",
+			},
+		},
+		{
+			name:     "empty format in `key` block leaves the key as-is",
+			path:     "stage/app-a/db-credentials",
+			format:   "",
+			noPrefix: true,
+			upCase:   true,
+			data: &dependency.Secret{
+				Data: map[string]interface{}{
+					"metadata": map[string]interface{}{
+						"destroyed": bool(false),
+						"version":   "1",
+					},
+					"data": map[string]interface{}{
+						"user":     "db-app-user",
+						"password": "db-app-password",
+					},
+				},
+			},
+			keys: &KeyFormats{
+				&KeyFormat{
+					Name:   config.String("password"),
+					Format: nil,
+				},
+				&KeyFormat{
+					Name:   config.String("user"),
+					Format: nil,
+				},
+			},
+			expectedEnv: map[string]string{
+				"PASSWORD": "db-app-password",
+				"USER":     "db-app-user",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				Secrets: &PrefixConfigs{
+					&PrefixConfig{
+						NoPrefix: config.Bool(tc.noPrefix),
+						Path:     config.String(tc.path),
+						Format:   config.String(tc.format),
+						Keys:     tc.keys,
+					},
+				},
+				Upcase: config.Bool(tc.upCase),
+			}
+
+			c := DefaultConfig().Merge(&cfg)
+			r, err := NewRunner(c, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vrq, err := dependency.NewVaultReadQuery(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := make(map[string]string)
+			appendError := r.appendSecrets(env, vrq, tc.data)
+			if appendError != nil {
+				t.Fatal(err)
+			}
+
+			if !reflect.DeepEqual(tc.expectedEnv, env) {
+				t.Errorf("\nexp: %#v\nact: %#v", tc.expectedEnv, env)
+			}
+		})
+	}
+}
+
 func TestRunner_appendPrefixes(t *testing.T) {
 	t.Parallel()
 
@@ -206,7 +569,7 @@ func TestRunner_appendPrefixes(t *testing.T) {
 			path:     "app/my_service",
 			noPrefix: config.Bool(false),
 			data: []*dependency.KeyPair{
-				&dependency.KeyPair{
+				{
 					Key:   "mykey",
 					Value: "myValue",
 				},
@@ -218,7 +581,7 @@ func TestRunner_appendPrefixes(t *testing.T) {
 			path:     "app/my_service",
 			noPrefix: config.Bool(true),
 			data: []*dependency.KeyPair{
-				&dependency.KeyPair{
+				{
 					Key:   "mykey",
 					Value: "myValue",
 				},
@@ -230,7 +593,7 @@ func TestRunner_appendPrefixes(t *testing.T) {
 			path:     "app/my_service",
 			noPrefix: nil,
 			data: []*dependency.KeyPair{
-				&dependency.KeyPair{
+				{
 					Key:   "mykey",
 					Value: "myValue",
 				},
@@ -275,6 +638,184 @@ func TestRunner_appendPrefixes(t *testing.T) {
 			}
 			if ok && value != tc.data[0].Value {
 				t.Fatalf("values didn't match, expected (%s), got (%s)", tc.data[0].Value, value)
+			}
+		})
+	}
+}
+
+func TestRunner_appendServices(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		query          string
+		config         Config
+		data           []*dependency.CatalogService
+		keyValue       map[string]string
+		serviceID      string
+		serviceName    string
+		serviceAddress string
+		serviceTag     string
+		servicePort    string
+	}{
+		{
+			name:   "service appends data",
+			query:  "service",
+			config: Config{},
+			data: []*dependency.CatalogService{
+				{
+					ServiceID:      "id",
+					ServiceName:    "foo",
+					ServiceAddress: "address",
+					ServiceTags:    dependency.ServiceTags{"tag1", "tag2"},
+					ServicePort:    8080,
+				},
+			},
+			keyValue: map[string]string{
+				"foo/id":      "id",
+				"foo/name":    "foo",
+				"foo/address": "address",
+				"foo/tag":     "tag1,tag2",
+				"foo/port":    "8080",
+			},
+			serviceID:      "foo/id",
+			serviceName:    "foo/name",
+			serviceAddress: "foo/address",
+			serviceTag:     "foo/tag",
+			servicePort:    "foo/port",
+		},
+		{
+			name:   "service appends data",
+			query:  "service",
+			config: Config{},
+			data: []*dependency.CatalogService{
+				{
+					ServiceID:      "fail_id",
+					ServiceName:    "foo",
+					ServiceAddress: "fail_address",
+					ServiceTags:    dependency.ServiceTags{"tag1"},
+					ServicePort:    8081,
+				},
+				{
+					ServiceID:      "id",
+					ServiceName:    "foo",
+					ServiceAddress: "address",
+					ServiceTags:    dependency.ServiceTags{"tag1", "tag2"},
+					ServicePort:    8080,
+				},
+			},
+			keyValue: map[string]string{
+				"foo/id":      "id",
+				"foo/name":    "foo",
+				"foo/address": "address",
+				"foo/tag":     "tag1,tag2",
+				"foo/port":    "8080",
+			},
+			serviceID:      "foo/id",
+			serviceName:    "foo/name",
+			serviceAddress: "foo/address",
+			serviceTag:     "foo/tag",
+			servicePort:    "foo/port",
+		},
+		{
+			name:  "service appends data with a custom format",
+			query: "service",
+			config: Config{
+				Services: &ServiceConfigs{
+					&ServiceConfig{
+						Query:         config.String("service"),
+						FormatId:      config.String("{{key}}/{{service}}/test"),
+						FormatName:    config.String("{{key}}/{{service}}/test"),
+						FormatAddress: config.String("{{key}}/{{service}}/test"),
+						FormatTag:     config.String("{{key}}/{{service}}/test"),
+						FormatPort:    config.String("{{key}}/{{service}}/test"),
+					},
+				},
+			},
+			data: []*dependency.CatalogService{
+				{
+					ServiceID:      "id",
+					ServiceName:    "foo",
+					ServiceAddress: "address",
+					ServiceTags:    dependency.ServiceTags{"tag1", "tag2"},
+					ServicePort:    8080,
+				},
+			},
+			keyValue: map[string]string{
+				"id/foo/test":      "id",
+				"name/foo/test":    "foo",
+				"address/foo/test": "address",
+				"tag/foo/test":     "tag1,tag2",
+				"port/foo/test":    "8080",
+			},
+			serviceID:      "id/foo/test",
+			serviceName:    "name/foo/test",
+			serviceAddress: "address/foo/test",
+			serviceTag:     "tag/foo/test",
+			servicePort:    "port/foo/test",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := DefaultConfig().Merge(&tc.config)
+			r, err := NewRunner(c, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			csq, err := dependency.NewCatalogServiceQuery(tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := make(map[string]string)
+			appendError := r.appendServices(env, csq, tc.data)
+			if appendError != nil {
+				t.Fatalf("got err: %s", appendError)
+			}
+
+			if len(env) != 5 {
+				t.Fatalf("Expected only 1 value in this test")
+			}
+
+			value, ok := env[tc.serviceID]
+			if !ok {
+				t.Fatalf("expected (%s) key, but was not found", tc.serviceID)
+			}
+			if ok && value != tc.keyValue[tc.serviceID] {
+				t.Fatalf("values didn't match, expected (%s), got (%s)", tc.keyValue[tc.serviceID], value)
+			}
+
+			value, ok = env[tc.serviceName]
+			if !ok {
+				t.Fatalf("expected (%s) key, but was not found", tc.serviceName)
+			}
+			if ok && value != tc.keyValue[tc.serviceName] {
+				t.Fatalf("values didn't match, expected (%s), got (%s)", tc.keyValue[tc.serviceName], value)
+			}
+
+			value, ok = env[tc.serviceAddress]
+			if !ok {
+				t.Fatalf("expected (%s) key, but was not found", tc.serviceAddress)
+			}
+			if ok && value != tc.keyValue[tc.serviceAddress] {
+				t.Fatalf("values didn't match, expected (%s), got (%s)", tc.keyValue[tc.serviceAddress], value)
+			}
+
+			value, ok = env[tc.serviceTag]
+			if !ok {
+				t.Fatalf("expected (%s) key, but was not found", tc.serviceTag)
+			}
+			if ok && value != tc.keyValue[tc.serviceTag] {
+				t.Fatalf("values didn't match, expected (%s), got (%s)", tc.keyValue[tc.serviceTag], value)
+			}
+
+			value, ok = env[tc.servicePort]
+			if !ok {
+				t.Fatalf("expected (%s) key, but was not found", tc.servicePort)
+			}
+			if ok && value != tc.keyValue[tc.servicePort] {
+				t.Fatalf("values didn't match, expected (%s), got (%s)", tc.keyValue[tc.servicePort], value)
 			}
 		})
 	}
